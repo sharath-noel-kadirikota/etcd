@@ -81,6 +81,9 @@ type Client struct {
 	callOpts []grpc.CallOption
 
 	lg atomic.Pointer[zap.Logger]
+
+	// dialWg tracks background connectivity probes started by Dial.
+	dialWg sync.WaitGroup
 }
 
 // New creates a new etcdv3 client from a given configuration.
@@ -147,6 +150,7 @@ func (c *Client) GetLogger() *zap.Logger {
 // Close shuts down the client's etcd connections.
 func (c *Client) Close() error {
 	c.cancel()
+	c.dialWg.Wait()
 	if c.Watcher != nil {
 		c.Watcher.Close()
 	}
@@ -280,7 +284,7 @@ func (c *Client) Dial(ep string) (*grpc.ClientConn, error) {
 
 	// Using ad-hoc created resolver, to guarantee only explicitly given
 	// endpoint is used.
-	return c.dial(creds, grpc.WithResolvers(resolver.New(ep)))
+	return c.dial(creds, false, grpc.WithResolvers(resolver.New(ep)))
 }
 
 func (c *Client) getToken(ctx context.Context) error {
@@ -312,11 +316,14 @@ func (c *Client) getToken(ctx context.Context) error {
 func (c *Client) dialWithBalancer(dopts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	creds := c.credentialsForEndpoint(c.Endpoints()[0])
 	opts := append(dopts, grpc.WithResolvers(c.resolver))
-	return c.dial(creds, opts...)
+	return c.dial(creds, true, opts...)
 }
 
-// dial configures and dials any grpc balancer target.
-func (c *Client) dial(creds grpccredentials.TransportCredentials, dopts ...grpc.DialOption) (*grpc.ClientConn, error) {
+// dial configures and dials any grpc balancer target. When block is true and a
+// DialTimeout is configured, dial waits for the connection to become usable.
+// Otherwise it returns immediately and the connection is probed in the
+// background so that unreachable endpoints are still reported in the logs.
+func (c *Client) dial(creds grpccredentials.TransportCredentials, block bool, dopts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	opts := c.dialSetupOpts(creds, dopts...)
 
 	if c.authTokenBundle != nil {
@@ -330,7 +337,11 @@ func (c *Client) dial(creds grpccredentials.TransportCredentials, dopts ...grpc.
 	if err != nil {
 		return nil, err
 	}
-	if dialTimeout := c.cfg.DialTimeout; dialTimeout > 0 {
+	dialTimeout := c.cfg.DialTimeout
+	if dialTimeout <= 0 {
+		return conn, nil
+	}
+	if block {
 		dctx, cancel := context.WithTimeout(c.ctx, dialTimeout)
 		defer cancel()
 
@@ -338,7 +349,19 @@ func (c *Client) dial(creds grpccredentials.TransportCredentials, dopts ...grpc.
 			conn.Close()
 			return nil, err
 		}
+		return conn, nil
 	}
+
+	c.dialWg.Add(1)
+	go func() {
+		defer c.dialWg.Done()
+		dctx, cancel := context.WithTimeout(c.ctx, dialTimeout)
+		defer cancel()
+		if err := waitForConnection(dctx, conn); err != nil {
+			c.GetLogger().Warn("endpoint not reachable within dial timeout",
+				zap.String("target", conn.Target()), zap.Error(err))
+		}
+	}()
 	return conn, nil
 }
 

@@ -636,3 +636,35 @@ func (mc *mockCluster) MemberUpdate(ctx context.Context, id uint64, peerAddrs []
 func (mc *mockCluster) MemberPromote(ctx context.Context, id uint64) (*MemberPromoteResponse, error) {
 	return nil, nil
 }
+
+func TestDialSingleEndpointDoesNotBlock(t *testing.T) {
+	testutil.RegisterLeakDetection(t)
+
+	cfg := Config{
+		Endpoints:   []string{"127.0.0.1:12345"},
+		DialTimeout: 5 * time.Second,
+	}
+	c := NewCtxClient(t.Context(), WithZapLogger(zaptest.NewLogger(t).Named("client")))
+	c.cfg = cfg
+	c.endpoints = cfg.Endpoints
+
+	// Nothing listens on the port; Dial must hand back the connection
+	// right away instead of waiting out the dial timeout.
+	start := time.Now()
+	conn, err := c.Dial("http://254.0.0.1:12345")
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Less(t, time.Since(start), time.Second)
+
+	// Close must also return promptly, without waiting for the probe.
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		c.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return in time")
+	}
+}
